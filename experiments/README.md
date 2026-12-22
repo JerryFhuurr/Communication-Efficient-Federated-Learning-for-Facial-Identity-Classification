@@ -52,3 +52,6 @@ Inspect a grid before starting it:
 ```powershell
 .venv\Scripts\python.exe -m flower_face.experiment_suite --config experiments/synthetic-grid.toml --plan-only
 ```
+
+See the [CIFAR-10 scheduled budget experiment](scheduled_budget/README.md) for
+checkpoint verification, continuation from round 40 and offline comparison.
