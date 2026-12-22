@@ -39,6 +39,10 @@ def train(msg: Message, context: Context):
                        weight_decay=config.get("weight-decay", 0.0))
     verify_fixed_state(model.state_dict(), fixed_reference)
     content = RecordDict({"metrics": MetricRecord({"train_loss": loss, "num-examples": len(loader.dataset)})})
+    if config.get("block-size", 0):
+        from flower_face.block_feedback import encode
+        return encode({k:v for k,v in model.state_dict().items() if k not in fixed},
+                      reference, config, client_id, msg, content['metrics'])
     if method == "qsgd-llz-adaptive":
         from federated_compression.adaptive_llz import encode_reply, settings
         from flower_face.communication import measure_message

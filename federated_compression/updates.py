@@ -163,3 +163,65 @@ def decode_update(content, reference, *, levels, server_round, method="qsgd",
             raise ValueError(f"QSGD packet levels/shape/dtype mismatch: {name}")
         decoded[name] = torch.from_numpy(qsgd.dequantize(q))
     return decoded
+
+
+def block_candidates(trained, reference, previous, *, seed, step, client,
+                     block, levels, window, tolerances):
+    """Use one QSGD draw for every trial. -1 denotes dense QSGD without LLZ."""
+    from compression import block_qsgd as codec
+
+    if set(reference) != set(trained) or (previous is not None and set(previous) != set(reference)):
+        raise ValueError("Missing or unexpected tensor")
+    rng = np.random.default_rng(np.random.SeedSequence([seed, step, client, 0x51534744]))
+    trials = {p: dict(packets={}, residual={}, added=0., energy=0., max_error=0)
+              for p in tolerances}
+    energy = qerror = norm_bytes = 0
+
+    def sq(a):
+        return float(np.sum(np.square(a, dtype=np.float64)))
+
+    for name in sorted(reference):
+        x = trained[name].detach().cpu() - reference[name]
+        if previous is not None:
+            r = previous[name]
+            if r.shape != x.shape or r.dtype != x.dtype:
+                raise ValueError("Residual shape or dtype mismatch")
+            x = x + r
+        a = x.numpy().ravel()
+        codes, norms = codec.quantize(a, block, levels, rng)
+        z = codec.reconstruct(codes, norms, block, levels, a.dtype)
+        norm_bytes += norms.nbytes
+        energy += sq(a)
+        qerror += sq(z.astype(float) - a)
+        for p, trial in trials.items():
+            packet = codec.pack(codes, norms, block, levels, p, window)
+            recovered, scales = codec.unpack(packet, a.size, block, levels, p, window)
+            change = int(np.max(np.abs(recovered.astype(np.int32) - codes), initial=0))
+            if change > max(0, p):
+                raise ValueError("Symbol tolerance violation")
+            y = codec.reconstruct(recovered, scales, block, levels, a.dtype)
+            trial['max_error'] = max(trial['max_error'], change)
+            trial['packets'][name] = packet
+            trial['added'] += sq(y.astype(float) - z)
+            # Includes quantisation error, even for dense QSGD and exact LLZ.
+            trial['residual'][name] = torch.from_numpy((a - y).reshape(x.shape))
+            trial['energy'] += sq(a.astype(float) - y)
+    for trial in trials.values():
+        trial.update(input_energy=energy, q_error=qerror, norm_bytes=norm_bytes,
+                     D_Q=qerror / energy if energy else 0.,
+                     D_add=trial['added'] / energy if energy else 0.,
+                     D_total=trial['energy'] / energy if energy else 0.)
+    return trials
+
+
+def decode_block_update(packets, reference, *, block, levels, p, window):
+    from compression import block_qsgd as codec
+
+    if set(packets) != set(reference):
+        raise ValueError("Model keys differ")
+    state = {}
+    for key, base in reference.items():
+        codes, norms = codec.unpack(packets[key], base.numel(), block, levels, p, window)
+        values = codec.reconstruct(codes, norms, block, levels, base.numpy().dtype)
+        state[key] = torch.from_numpy(values.reshape(base.shape))
+    return state
